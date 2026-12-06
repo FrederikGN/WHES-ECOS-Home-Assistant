@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -17,13 +18,16 @@ from .api import (
     EcosHubApiError,
     EcosHubAuthError,
     EcosHubClient,
+    EcosHubConnectionError,
     EcosHubControlForbidden,
     EcosHubError,
+    mask_serial,
 )
 from .const import (
     BACKOFF_MAX_INTERVAL,
     CONF_SCAN_INTERVAL,
     CONFIG_MODULE_BATTERY,
+    CONFIG_READ_RETRY_DELAY_SECONDS,
     CONFIG_REFRESH_SECONDS,
     DEFAULT_BATTERY_POWER,
     DEFAULT_CONTROL_TIMEOUT,
@@ -72,7 +76,8 @@ class EcosHubCoordinator(DataUpdateCoordinator[EcosHubData]):
         super().__init__(
             hass,
             _LOGGER,
-            name=f"{DOMAIN} {device_sn}",
+            # The name heads every log line the coordinator writes.
+            name=f"{DOMAIN} {mask_serial(device_sn)}",
             update_interval=timedelta(seconds=interval),
             config_entry=entry,
         )
@@ -275,6 +280,27 @@ class EcosHubCoordinator(DataUpdateCoordinator[EcosHubData]):
 
         return EcosHubData(metrics=metrics, device=device, config=config)
 
+    async def _async_read_config_before_write(self) -> dict[str, Any]:
+        """Read the current battery settings, trying once more on a blip.
+
+        Only plain API errors and network failures are retried; a rejected key
+        or missing permission will not fix itself in three seconds.
+        """
+        try:
+            return await self.client.async_query_config(
+                self.device_sn, CONFIG_MODULE_BATTERY
+            )
+        except (EcosHubApiError, EcosHubConnectionError) as err:
+            _LOGGER.info(
+                "Reading battery config before writing failed (%s); "
+                "trying once more",
+                err,
+            )
+        await asyncio.sleep(CONFIG_READ_RETRY_DELAY_SECONDS)
+        return await self.client.async_query_config(
+            self.device_sn, CONFIG_MODULE_BATTERY
+        )
+
     async def async_write_battery_config(self, **fields: Any) -> None:
         """Change specific battery settings, leaving everything else alone.
 
@@ -289,9 +315,7 @@ class EcosHubCoordinator(DataUpdateCoordinator[EcosHubData]):
         better than silently altering settings the user did not touch.
         """
         try:
-            current = await self.client.async_query_config(
-                self.device_sn, CONFIG_MODULE_BATTERY
-            )
+            current = await self._async_read_config_before_write()
         except EcosHubError as err:
             raise HomeAssistantError(
                 f"Could not read current battery config before writing: {err}"
@@ -335,9 +359,7 @@ class EcosHubCoordinator(DataUpdateCoordinator[EcosHubData]):
             )
 
         try:
-            current = await self.client.async_query_config(
-                self.device_sn, CONFIG_MODULE_BATTERY
-            )
+            current = await self._async_read_config_before_write()
         except EcosHubError as err:
             raise HomeAssistantError(
                 f"Could not read current schedule before writing: {err}"

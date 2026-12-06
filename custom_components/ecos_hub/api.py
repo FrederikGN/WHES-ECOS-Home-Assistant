@@ -26,6 +26,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -38,6 +39,26 @@ from .const import API_PREFIX, MODE_REQUIRED_PARAMS
 _LOGGER = logging.getLogger(__name__)
 
 TIMEOUT = aiohttp.ClientTimeout(total=30)
+
+
+_DEVICE_IN_PATH = re.compile(r"(/devices/)([^/?]+)")
+
+
+def mask_serial(device_sn: str) -> str:
+    """Shorten a serial number to its last four characters for log output.
+
+    Log lines get pasted into forums and GitHub issues, and the serial is what
+    identifies the installation, so it never goes into a log whole. Four
+    characters still tell two devices on one account apart.
+    """
+    return f"...{device_sn[-4:]}" if len(device_sn) > 4 else "..."
+
+
+def _mask_path(path: str) -> str:
+    """Mask the serial in a request path quoted by an error message."""
+    return _DEVICE_IN_PATH.sub(
+        lambda match: match.group(1) + mask_serial(match.group(2)), path
+    )
 
 
 class EcosHubError(Exception):
@@ -145,7 +166,9 @@ class EcosHubClient:
                 response.raise_for_status()
                 payload = await response.json(content_type=None)
         except aiohttp.ClientResponseError as err:
-            raise EcosHubConnectionError(f"HTTP {err.status} from {path}") from err
+            raise EcosHubConnectionError(
+                f"HTTP {err.status} from {_mask_path(path)}"
+            ) from err
         except aiohttp.ClientError as err:
             raise EcosHubConnectionError(str(err)) from err
 
@@ -220,7 +243,7 @@ class EcosHubClient:
         rows = data.get("rows") or []
         names = data.get("columns") or []
         if not rows or not names:
-            _LOGGER.debug("No metrics rows returned for %s", device_sn)
+            _LOGGER.debug("No metrics rows returned for %s", mask_serial(device_sn))
             return {}
 
         merged: dict[str, Any] = {}
@@ -237,7 +260,7 @@ class EcosHubClient:
             "Merged %d/%d metrics for %s across %d rows",
             len(merged) - 1,
             len(names),
-            device_sn,
+            mask_serial(device_sn),
             len(rows),
         )
         return merged
@@ -289,7 +312,9 @@ class EcosHubClient:
                 ) from err
             raise
 
-        _LOGGER.debug("Set control mode %s on %s with %s", mode, device_sn, body)
+        _LOGGER.debug(
+            "Set control mode %s on %s with %s", mode, mask_serial(device_sn), body
+        )
 
     async def async_query_config(self, device_sn: str, module: str) -> dict[str, Any]:
         """Read one configuration module from the device.
@@ -365,7 +390,11 @@ class EcosHubClient:
             f"{API_PREFIX}/devices/{device_sn}/config/battery-setting",
             json_body=body,
         )
-        _LOGGER.debug("Wrote battery config for %s: %s", device_sn, body)
+        _LOGGER.debug(
+            "Wrote battery config for %s: %s",
+            mask_serial(device_sn),
+            {key: value for key, value in body.items() if key != "deviceSn"},
+        )
 
     async def async_bind_vpp_devices(self, device_sns: list[str]) -> dict[str, Any]:
         """Bind devices to the VPP user behind these credentials."""

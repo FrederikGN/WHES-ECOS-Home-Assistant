@@ -345,12 +345,25 @@ The API also answers `5000 Internal error` from time to time, notably around
 its nightly maintenance window. Those failures are ridden out on the last
 known readings too.
 
-Either way, readings are only kept until the newest sample is **10 minutes
+Either way, readings are only kept until the newest sample is **20 minutes
 old**. After that every entity goes unavailable, so an automation can never
 keep acting on a state of charge that has silently stopped updating. The age
 is taken from the sample timestamp, so a device that stops uploading is caught
 even while the API itself answers fine. Authentication failures are never
 tolerated, since bad credentials will not fix themselves.
+
+The limit used to be 10 minutes, but the Open API regularly lets its newest
+sample age just past that before the next one arrives, even while the ECOS
+app shows the battery online. Every entity then flickered unavailable for a
+minute at a time, many times a night.
+
+Writing a battery setting first reads the current settings back, so the
+fields you did not touch are sent unchanged. If that read fails on an API
+blip (`4000 An unknown error occurred`, `5000 Internal error`, a network
+error) it is tried once more after three seconds before the write gives up.
+
+Log lines name the device by the last four characters of its serial number
+only, so a log can be shared without identifying the installation.
 
 Polling also backs off while the API is failing: the interval doubles per
 failure up to ten minutes, then resets on the first success. A five-hour
