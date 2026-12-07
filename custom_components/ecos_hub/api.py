@@ -61,6 +61,25 @@ def _mask_path(path: str) -> str:
     )
 
 
+# A row stamped further ahead than this is not trusted as "now". The device
+# endpoint has been seen reporting update times hours in the future, so a
+# wrong clock somewhere upstream is a real possibility, and a future stamp
+# would otherwise make readings look fresh for as long as it lasts.
+MAX_FUTURE_SKEW_MS = 60_000
+
+
+def _row_time(row: dict[str, Any]) -> float | None:
+    """The sample time of one metrics row in epoch milliseconds, if usable."""
+    try:
+        return float(row.get("time"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso(epoch_ms: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch_ms / 1000))
+
+
 class EcosHubError(Exception):
     """Base error."""
 
@@ -204,13 +223,14 @@ class EcosHubClient:
     ) -> dict[str, Any]:
         """Return the most recent known value for every metric.
 
-        The endpoint answers with ``{"columns": [...], "rows": [[...], ...]}``
-        ordered oldest-first. Rows are frequently sparse: this is a time-series
+        The endpoint answers with ``{"columns": [...], "rows": [[...], ...]}``,
+        usually but not always ordered oldest-first. Rows are frequently sparse: this is a time-series
         store and not every field is written in every sample, so the newest row
         alone often has nulls scattered through it. Taking just ``rows[-1]``
         therefore makes entities flip to "unknown" at random.
 
-        Instead we walk backwards from the newest row and keep the first
+        Instead we order the rows by time, walk backwards from the newest and
+        keep the first
         non-null value we find for each column, producing a complete snapshot
         of the latest known state. ``_sample_time`` carries the timestamp of the
         newest row so callers can tell how fresh the data is.
@@ -246,22 +266,47 @@ class EcosHubClient:
             _LOGGER.debug("No metrics rows returned for %s", mask_serial(device_sn))
             return {}
 
+        # The rows are not reliably ordered by time -- the newest row has been
+        # seen somewhere other than last, making fresh data look 18 minutes
+        # old -- so they are put in order here rather than trusted. Rows with
+        # no usable time, or one in the future, sort first: they only fill in
+        # what the trustworthy rows leave blank.
+        latest_allowed = time.time() * 1000 + MAX_FUTURE_SKEW_MS
+
+        def trusted_time(record: dict[str, Any]) -> float:
+            stamp = _row_time(record)
+            if stamp is None or stamp > latest_allowed:
+                return float("-inf")
+            return stamp
+
+        records = sorted((dict(zip(names, row)) for row in rows), key=trusted_time)
+
         merged: dict[str, Any] = {}
-        for row in reversed(rows):
-            for name, value in zip(names, row):
+        for record in reversed(records):
+            for name, value in record.items():
                 if value is not None and name not in merged:
                     merged[name] = value
             if len(merged) == len(names):
                 break
 
-        merged["_sample_time"] = dict(zip(names, rows[-1])).get("time")
+        # Freshness comes from the newest row that is not in the future. If
+        # every row is, there is no trustworthy time and None is reported, so
+        # the coordinator falls back to timing its own successful fetches.
+        times = [t for t in map(_row_time, records) if t is not None]
+        past = [t for t in times if t <= latest_allowed]
+        merged["_sample_time"] = max(past) if past else None
 
         _LOGGER.debug(
-            "Merged %d/%d metrics for %s across %d rows",
+            "Merged %d/%d metrics for %s across %d rows, sampled %s to %s%s",
             len(merged) - 1,
             len(names),
             mask_serial(device_sn),
             len(rows),
+            _iso(min(times)) if times else "unknown",
+            _iso(max(times)) if times else "unknown",
+            f"; ignored {len(times) - len(past)} future row(s)"
+            if len(past) < len(times)
+            else "",
         )
         return merged
 
