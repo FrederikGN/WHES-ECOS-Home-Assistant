@@ -58,13 +58,25 @@ METRICS_LOOKBACK: Final = timedelta(minutes=30)
 # This is measured as the age of the newest sample, not as a count of failed
 # attempts: with backoff, ten attempts stretch to well over an hour, and a
 # device that stops uploading never produces a failed attempt at all.
-MAX_STALE_DATA: Final = timedelta(minutes=10)
+#
+# It was 10 minutes, but the Open API's newest sample routinely ages just past
+# that before the next one lands -- observed at 10:02 to 10:55, many times a
+# night -- so every entity flickered unavailable and automations failed on
+# them. It must stay below METRICS_LOOKBACK, past which no rows come back.
+MAX_STALE_DATA: Final = timedelta(minutes=20)
 
 # Once the API is clearly down, back off instead of hammering it. The interval
 # doubles per failure up to this ceiling, then resets on the first success.
 # A multi-hour outage otherwise means hundreds of pointless requests, which is
 # a good way to get an access key throttled.
 BACKOFF_MAX_INTERVAL: Final = timedelta(minutes=10)
+
+# Before writing battery settings the current ones are read back, so the write
+# leaves the untouched fields alone. The API intermittently fails that read
+# ("[4000] An unknown error occurred", "[5000] Internal error"), and failing
+# the whole write over one bad answer made scheduled charging silently skip
+# an hour. The read is tried once more after this pause.
+CONFIG_READ_RETRY_DELAY_SECONDS: Final = 3
 
 MANUFACTURER: Final = "WEIHENG"
 

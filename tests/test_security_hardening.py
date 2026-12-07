@@ -121,7 +121,7 @@ async def test_device_stopped_uploading(hass: HomeAssistant) -> None:
     """The API answers fine, but the newest sample is old: unavailable."""
     client = _client()
     coord = _coordinator(hass, client)
-    client.async_get_latest_metrics.return_value = _metrics(timedelta(minutes=12))
+    client.async_get_latest_metrics.return_value = _metrics(MAX_STALE_DATA + timedelta(minutes=2))
     with pytest.raises(UpdateFailed, match="has not reported"):
         await coord._async_update_data()
 
@@ -143,7 +143,7 @@ async def test_empty_rows_reuse_previous_only_while_fresh(hass: HomeAssistant) -
     data = await coord._async_update_data()
     assert data.metrics["bat_soc"] == 55
 
-    coord.data = EcosHubData(metrics=_metrics(timedelta(minutes=11)))
+    coord.data = EcosHubData(metrics=_metrics(MAX_STALE_DATA + timedelta(minutes=1)))
     with pytest.raises(UpdateFailed):
         await coord._async_update_data()
 
