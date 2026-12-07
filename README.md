@@ -357,6 +357,11 @@ sample age just past that before the next one arrives, even while the ECOS
 app shows the battery online. Every entity then flickered unavailable for a
 minute at a time, many times a night.
 
+The rows of a metrics answer are not always in time order, so they are
+sorted before use and the sample age comes from the newest one. A row stamped
+more than a minute in the future never counts as fresh: a wrong clock
+upstream must not make old readings look current.
+
 Writing a battery setting first reads the current settings back, so the
 fields you did not touch are sent unchanged. If that read fails on an API
 blip (`4000 An unknown error occurred`, `5000 Internal error`, a network

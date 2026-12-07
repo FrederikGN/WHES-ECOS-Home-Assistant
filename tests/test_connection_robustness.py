@@ -221,3 +221,94 @@ async def test_debug_lines_do_not_carry_the_serial(
 
     assert "Wrote battery config" in caplog.text
     assert SN not in caplog.text
+
+
+# --- Row order and clock skew in the metrics feed -------------------------
+
+
+def _client_answering(rows: list[list]) -> EcosHubClient:
+    client = EcosHubClient(
+        session=None, host="https://example.invalid", access_key="k", access_secret="s"
+    )
+    payload = {
+        "code": 200,
+        "data": {"columns": ["time", "bat_soc", "grid_power"], "rows": rows},
+    }
+    client._request = AsyncMock(return_value=payload)
+    return client
+
+
+def _ago(minutes: float) -> int:
+    return int((time.time() - minutes * 60) * 1000)
+
+
+async def test_unordered_rows_report_the_newest_sample() -> None:
+    """The newest row is not last: its time and values still win."""
+    newest = _ago(0.25)
+    client = _client_answering(
+        [
+            [_ago(20), 40, 100],
+            [newest, 55, None],
+            [_ago(18.5), 41, 200],
+        ]
+    )
+
+    merged = await client.async_get_latest_metrics(SN, 0, 1, ["bat_soc"])
+
+    assert merged["_sample_time"] == newest
+    assert merged["bat_soc"] == 55
+    # A gap in the newest row is filled from the next newest, not an older one.
+    assert merged["grid_power"] == 200
+
+
+async def test_future_rows_neither_set_freshness_nor_override_values() -> None:
+    """A row stamped hours ahead cannot make stale data look fresh."""
+    trusted = _ago(15)
+    client = _client_answering(
+        [
+            [trusted, 41, None],
+            [_ago(-6 * 60), 99, 300],
+        ]
+    )
+
+    merged = await client.async_get_latest_metrics(SN, 0, 1, ["bat_soc"])
+
+    assert merged["_sample_time"] == trusted
+    assert merged["bat_soc"] == 41
+    # It may still fill a gap the trustworthy rows leave.
+    assert merged["grid_power"] == 300
+
+
+async def test_all_rows_in_the_future_leave_no_sample_time(
+    hass: HomeAssistant,
+) -> None:
+    """With no trustworthy time, freshness falls back to the fetch itself."""
+    client = _client_answering([[_ago(-6 * 60), 55, 100]])
+    merged = await client.async_get_latest_metrics(SN, 0, 1, ["bat_soc"])
+    assert merged["_sample_time"] is None
+
+    mock = _client()
+    mock.async_get_latest_metrics.return_value = merged
+    coord = _coordinator(hass, mock)
+    data = await coord._async_update_data()
+    assert data.metrics["bat_soc"] == 55
+
+
+async def test_a_little_clock_drift_is_tolerated() -> None:
+    """Thirty seconds ahead is drift, not a wrong clock."""
+    ahead = int((time.time() + 30) * 1000)
+    client = _client_answering([[_ago(5), 40, 100], [ahead, 55, 200]])
+    merged = await client.async_get_latest_metrics(SN, 0, 1, ["bat_soc"])
+    assert merged["_sample_time"] == ahead
+    assert merged["bat_soc"] == 55
+
+
+async def test_debug_line_shows_the_sample_span(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _client_answering([[_ago(20), 40, 100], [_ago(1), 55, 200]])
+    with caplog.at_level(logging.DEBUG, logger="custom_components.ecos_hub"):
+        await client.async_get_latest_metrics(SN, 0, 1, ["bat_soc"])
+
+    assert "across 2 rows, sampled 20" in caplog.text
+    assert SN not in caplog.text
